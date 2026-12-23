@@ -1,0 +1,6 @@
+{
+  "name": "BoardBank BD",
+  "description": "SSC & HSC Question Bank with automated web scraping, search harvesting, document parsing, and interactive exam practice.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
