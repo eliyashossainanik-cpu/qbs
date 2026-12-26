@@ -80,7 +80,7 @@ function inferYearAndLevel(badge) {
     const shortMatch = b.match(/\b(0\d|1\d|2[0-6])(?:\s*[-–/]\s*\d{2})?\b/);
     if (shortMatch) year = 2000 + Number(shortMatch[1]);
   }
-  return { level, board: b || 'Chorcha Archive', year };
+  return { level, board: b || '', year };
 }
 
 function extractCard(html, urlStr) {
@@ -129,7 +129,7 @@ function extractCard(html, urlStr) {
         level,
         type: 'MCQ',
         subject: '',
-        chapter: topic || 'Chorcha Question Archive',
+        chapter: topic || '',
         board,
         year,
         question: qText,

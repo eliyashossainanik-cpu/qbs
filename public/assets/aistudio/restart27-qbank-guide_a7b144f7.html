@@ -1,0 +1,38 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RESTART 27 QBank Guide</title><style>:root{color-scheme:light;--bg:#fff;--fg:#1b1f27;--box:#f3f4f7;--line:#d9dce3;--a:#4f46e5}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0f1117;--fg:#e6e8ee;--box:#191c26;--line:#2c3140;--a:#a5b4fc}}
+body{background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,sans-serif;max-width:820px;margin:auto;padding:24px}
+h1,h2{color:var(--a)}h2{border-bottom:1px solid var(--line);padding-bottom:4px;margin-top:32px}
+pre{background:var(--box);padding:14px;border-radius:8px;overflow-x:auto;font-size:13px}
+.w{overflow-x:auto}table{border-collapse:collapse;width:100%}td,th{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top}code{font-size:.9em}
+@media print{pre{white-space:pre-wrap}}</style><body><h1>RESTART 27 QBank Guide</h1><h2>1. Hosting</h2><div class="w"><table><tr><th>Part</th><th>Where</th></tr><tr><td>App</td><td>Cloudflare Pages, static upload (<code>RESTART27_V5_10_110_dist.zip</code>)</td></tr><tr><td>Questions</td><td>Separate static Pages project: <code>https://r27-qbank.pages.dev</code></td></tr><tr><td>Loading</td><td>Plain GET requests. No Worker, R2 or KV for questions</td></tr><tr><td>Fallback</td><td><code>/qbank/</code> on the app’s own origin</td></tr></table></div><h2>2. Qbank zip structure</h2><pre>manifest.json
+_headers
+c/&lt;level&gt;/&lt;subject&gt;/&lt;chapter&gt;.json    e.g. c/hsc/phy1/3.json
+b/&lt;level&gt;/&lt;board&gt;/&lt;year&gt;.json         e.g. b/ssc/dhaka/2017.json
+i/&lt;institute&gt;/&lt;year&gt;.json             e.g. i/buet/2019.json</pre><h3>manifest.json</h3><pre>{&quot;v&quot;:1797973667,&quot;total&quot;:84644,
+ &quot;c&quot;:{&quot;hsc/phy1/3&quot;:120},
+ &quot;b&quot;:{&quot;hsc/dhaka&quot;:{&quot;2022&quot;:80}},
+ &quot;i&quot;:{&quot;buet&quot;:{&quot;2019&quot;:100}}}</pre><h3>Chunk file</h3><pre>[{&quot;id&quot;:&quot;q3767d1b41e&quot;,&quot;q&quot;:&quot;Question&quot;,&quot;o&quot;:[&quot;A&quot;,&quot;B&quot;,&quot;C&quot;,&quot;D&quot;],&quot;a&quot;:3,
+  &quot;e&quot;:&quot;Explanation&quot;,&quot;s&quot;:&quot;bio1&quot;,&quot;c&quot;:2,&quot;y&quot;:2025,&quot;v&quot;:1}]</pre><div class="w"><table><tr><th>Field</th><th>Meaning</th></tr><tr><td>id</td><td>Hash of question and options</td></tr><tr><td>q, o</td><td>Question and options</td></tr><tr><td>a</td><td>Correct answer index, starts at 0</td></tr><tr><td>e, s, c, y</td><td>Optional explanation, subject ID, chapter, year</td></tr><tr><td>v</td><td>1 = build tier A, otherwise 0. Not a manual answer check</td></tr></table></div><h2>3. IDs</h2><div class="w"><table><tr><th>Item</th><th>Values</th></tr><tr><td>Level (path)</td><td>hsc, ssc, adm</td></tr><tr><td>Subject</td><td>e.g. phy1, bio1, bn1, ict, gk, ar-1, cm-1. Full lists in <code>syllabus/*.json</code></td></tr><tr><td>Chapter</td><td>Position in the subject’s chapter list from 1; 0 = unsorted</td></tr><tr><td>Board</td><td>dhaka, rajshahi, cumilla, jashore, chattogram, barishal, sylhet, dinajpur, mymensingh, madrasah, technical</td></tr><tr><td>Institute</td><td>e.g. du, ru, cu, ju, buet, cuet, kuet, ruet, med-central, dental, gst, agri-cluster. See <code>manifest.json</code></td></tr><tr><td>Type</td><td>MCQ only. CQ is not supported</td></tr></table></div><h2>4. _headers</h2><pre>/*
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=86400
+/manifest.json
+  Cache-Control: no-cache</pre><h2>5. Input format (incoming/*.json)</h2><pre>[{&quot;level&quot;:&quot;HSC&quot;,&quot;type&quot;:&quot;MCQ&quot;,&quot;department&quot;:&quot;Science&quot;,
+  &quot;subject&quot;:&quot;পদার্থবিজ্ঞান ১ম পত্র&quot;,&quot;chapter&quot;:&quot;ভেক্টর&quot;,
+  &quot;board&quot;:&quot;Dhaka Board&quot;,&quot;year&quot;:2025,
+  &quot;questionText&quot;:&quot;...&quot;,&quot;options&quot;:[&quot;A&quot;,&quot;B&quot;,&quot;C&quot;,&quot;D&quot;],
+  &quot;correctOptionIndex&quot;:0,&quot;explanation&quot;:&quot;&quot;,
+  &quot;sourceUrl&quot;:&quot;own:eliyas&quot;}]</pre><p>Levels: HSC, SSC, DU, Medical, Engineering, GST, Agri, RU_CU. <code>sourceUrl</code> must match a line in <code>allowed.txt</code>. Year is 0 if unknown.</p><h2>6. Push from Node.js</h2><p>A static Pages site cannot accept POST. Add a file to the GitHub repo; the Action builds and deploys it. Use this for your own questions or sources you have permission to reuse, not scraped question banks.</p><pre>const res = await fetch(
+  `https://api.github.com/repos/eliyashossainanik-cpu/r27-qbank-auto/contents/incoming/${Date.now()}.json`,
+  {
+    method: &#x27;PUT&#x27;,
+    headers: {
+      Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+      Accept: &#x27;application/vnd.github+json&#x27;
+    },
+    body: JSON.stringify({
+      message: &#x27;add questions&#x27;,
+      content: Buffer.from(JSON.stringify(items)).toString(&#x27;base64&#x27;)
+    })
+  }
+);
+if (!res.ok) throw new Error(`Push failed: ${res.status} ${await res.text()}`);</pre><p>Token: fine-grained, this repo only, Contents read and write. Keep old files in <code>incoming/</code>; every build uses the base data plus all of them.</p><h2>7. Deploy</h2><p><b>Automatic:</b> GitHub secrets <code>CLOUDFLARE_API_TOKEN</code> and <code>CLOUDFLARE_ACCOUNT_ID</code>, then push.</p><p><b>Manual:</b> run inside the folder that holds <code>manifest.json</code>:</p><pre>npx wrangler pages deploy . --project-name r27-qbank --branch main</pre></body></html>

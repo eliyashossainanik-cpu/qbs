@@ -22,30 +22,54 @@ function openVaultDb(): Promise<IDBDatabase> {
   });
 }
 
-function getVaultKey(q: QuestionItem): string {
-  if (q.sourceUrl && q.sourceUrl.trim()) {
-    return `${q.type}|${q.sourceUrl.trim()}`;
+function hashSnippet(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((h2 << 6) + (h2 >> 2));
+    h2 = Math.imul(h2, 0x85ebca6b);
   }
-  const body = (q.questionText ?? q.stem ?? q.writtenPrompt ?? '').trim().slice(0, 140);
-  return `${q.type}|${body}`;
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
-export async function saveQuestionsToVault(items: QuestionItem[]): Promise<number> {
+function getVaultKey(q: QuestionItem): string {
+  const body = (q.questionText ?? q.stem ?? q.writtenPrompt ?? '')
+    .normalize('NFC')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const opts = Array.isArray(q.options) ? q.options.slice(0, 4).join('|').toLowerCase() : '';
+  const fingerprint = hashSnippet(`${body}|${opts}`);
+  return `${q.type}|${fingerprint}`;
+}
+
+export async function saveQuestionsToVault(
+  items: QuestionItem[],
+  options?: { throwOnError?: boolean }
+): Promise<number> {
   if (!items || items.length === 0) return getVaultCount();
   try {
     const db = await openVaultDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      for (const item of items) {
-        store.put({ ...item, vaultKey: getVaultKey(item) });
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Vault write failed'));
-    });
+    const CHUNK = 1500;
+    for (let i = 0; i < items.length; i += CHUNK) {
+      const slice = items.slice(i, i + CHUNK);
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        for (const item of slice) {
+          store.put({ ...item, vaultKey: getVaultKey(item) });
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('Vault write failed'));
+        tx.onabort = () => reject(tx.error ?? new Error('Vault write aborted'));
+      });
+    }
     db.close();
-  } catch {
-    // ignore storage quota/availability errors
+  } catch (err) {
+    if (options?.throwOnError) throw err;
   }
   return getVaultCount();
 }
@@ -107,14 +131,23 @@ export async function replaceVaultWithItems(items: QuestionItem[]): Promise<numb
     const db = await openVaultDb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.clear();
-      for (const item of items) {
-        store.put({ ...item, vaultKey: getVaultKey(item) });
-      }
+      tx.objectStore(STORE_NAME).clear();
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Vault replace failed'));
+      tx.onerror = () => reject(tx.error ?? new Error('Vault clear failed'));
     });
+    const CHUNK = 2500;
+    for (let i = 0; i < items.length; i += CHUNK) {
+      const slice = items.slice(i, i + CHUNK);
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        for (const item of slice) {
+          store.put({ ...item, vaultKey: getVaultKey(item) });
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('Vault replace failed'));
+      });
+    }
     db.close();
   } catch {
     // ignore

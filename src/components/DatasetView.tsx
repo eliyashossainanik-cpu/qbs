@@ -1,5 +1,14 @@
-import { useState } from 'react';
-import { Check, Copy, Download, FileSpreadsheet, Plus } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Download,
+  FileArchive,
+  FileSpreadsheet,
+  Loader2,
+  Plus,
+  UploadCloud,
+} from 'lucide-react';
 import type {
   CoverageMatrix,
   ExamCategory,
@@ -8,6 +17,7 @@ import type {
 } from '../types/question';
 import { BATCH_LEVELS, DEPARTMENTS, EXAM_CATEGORIES } from '../types/question';
 import { exportQuestionsDownload, type ExportFormat } from '../utils/exportClient';
+import { buildR27ZipFromJson, type R27BuildReport } from '../utils/r27ZipBuilder';
 
 interface DatasetViewProps {
   stats: QuestionStats | null;
@@ -24,7 +34,66 @@ export function DatasetView({
 }: DatasetViewProps) {
   const [copied, setCopied] = useState(false);
   const [exportErr, setExportErr] = useState<string | null>(null);
+  const [r27Status, setR27Status] = useState<string | null>(null);
+  const [r27Pushing, setR27Pushing] = useState(false);
+  const [r27Building, setR27Building] = useState(false);
+  const [r27BuildReport, setR27BuildReport] = useState<R27BuildReport | null>(null);
+  const [allowedPrefixes, setAllowedPrefixes] = useState<string[]>(['own:']);
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string>('BUET');
+
+  useEffect(() => {
+    fetch('/api/r27/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (Array.isArray(data?.allowedSourcePrefixes) && data.allowedSourcePrefixes.length > 0) {
+          setAllowedPrefixes(data.allowedSourcePrefixes);
+        }
+      })
+      .catch(() => {
+        // default stays ['own:']
+      });
+  }, []);
+
+  const handleBuildR27Zip = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setExportErr(null);
+    setR27Status(null);
+    setR27BuildReport(null);
+    setR27Building(true);
+    try {
+      const merged: unknown[] = [];
+      for (const file of Array.from(files)) {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed)) merged.push(...parsed);
+        else if (parsed && Array.isArray(parsed.questions)) merged.push(...parsed.questions);
+        else throw new Error(`${file.name} does not contain a JSON array of questions.`);
+      }
+      const { blob, report } = await buildR27ZipFromJson(merged, allowedPrefixes);
+      setR27BuildReport(report);
+      if (!blob) {
+        setExportErr(
+          `0 permitted MCQs matched (${report.allowedPrefixes.join(', ')}). ${report.skippedUnpermitted} unpermitted record(s) skipped per RESTART 27 Section 6.`
+        );
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = report.filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      setR27Status(
+        `Built ${report.filename} with ${report.accepted} unique permitted MCQs (${report.chapterFiles} chapter, ${report.boardFiles} board, ${report.instituteFiles} institute chunks).`
+      );
+    } catch (err) {
+      setExportErr(err instanceof Error ? err.message : 'Failed to build R27 ZIP');
+    } finally {
+      setR27Building(false);
+      if (zipInputRef.current) zipInputRef.current.value = '';
+    }
+  };
 
   const copyJson = async () => {
     try {
@@ -160,6 +229,104 @@ export function DatasetView({
             </p>
           </button>
         </div>
+
+        {/* RESTART 27 Incoming Format, Local ZIP Builder & GitHub Auto-Push */}
+        <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900">
+              RESTART 27 Integration (<code>r27-qbank.pages.dev</code>)
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Builds Cloudflare-ready static QBank ZIP (<code>manifest.json</code>,{' '}
+              <code>_headers</code>, <code>c/</code>, <code>b/</code>, <code>i/</code>) or exports{' '}
+              <code>incoming/*.json</code>. Strictly includes only MCQ sources matching{' '}
+              <code>R27_ALLOWED_SOURCE_PREFIXES</code> ({allowedPrefixes.join(', ')}).
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <input
+              ref={zipInputRef}
+              type="file"
+              accept=".json,application/json"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                void handleBuildR27Zip(e.target.files);
+              }}
+            />
+            <button
+              type="button"
+              disabled={r27Building}
+              onClick={() => zipInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {r27Building ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-700" />
+              ) : (
+                <FileArchive className="w-3.5 h-3.5 text-emerald-700" />
+              )}
+              <span>{r27Building ? 'Building ZIP...' : 'Build R27 ZIP from JSON'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => triggerServerExport('r27', undefined, 'r27-incoming')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-700" />
+              <span>Download R27 JSON</span>
+            </button>
+            <button
+              type="button"
+              disabled={r27Pushing}
+              onClick={async () => {
+                setExportErr(null);
+                setR27Status(null);
+                setR27Pushing(true);
+                try {
+                  const res = await fetch('/api/r27/push', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({}),
+                  });
+                  const data = await res.json();
+                  if (!res.ok) throw new Error(data.error || 'Push failed');
+                  setR27Status(
+                    `Pushed ${data.pushedCount} permitted MCQs to ${data.repo}/${data.filePath}`
+                  );
+                } catch (err) {
+                  setExportErr(err instanceof Error ? err.message : 'GitHub push failed');
+                } finally {
+                  setR27Pushing(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {r27Pushing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <UploadCloud className="w-3.5 h-3.5" />
+              )}
+              <span>{r27Pushing ? 'Pushing...' : 'Push Permitted MCQs to GitHub'}</span>
+            </button>
+          </div>
+        </div>
+        {r27BuildReport && (
+          <div className="bg-slate-50 border border-slate-200 rounded-lg px-4 py-2.5 text-xs text-slate-700 font-mono tabular-nums flex flex-wrap gap-x-4 gap-y-1">
+            <span>Input: {r27BuildReport.totalInFile}</span>
+            <span className="text-emerald-700 font-semibold">
+              Packaged: {r27BuildReport.accepted}
+            </span>
+            <span>Skipped unpermitted: {r27BuildReport.skippedUnpermitted}</span>
+            <span>Duplicates: {r27BuildReport.skippedDuplicate}</span>
+            <span>Non-MCQ: {r27BuildReport.skippedNonMcq}</span>
+            <span>Invalid: {r27BuildReport.skippedInvalid}</span>
+          </div>
+        )}
+        {r27Status && (
+          <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-lg px-4 py-2.5 text-xs font-medium">
+            {r27Status}
+          </div>
+        )}
       </div>
 
       {/* 2000–2026 Year x Track Coverage Audit */}

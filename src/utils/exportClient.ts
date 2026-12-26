@@ -2,7 +2,7 @@ import * as XLSX from 'xlsx';
 import { SOURCE_DIRECTORY } from '../data/sourceRegistry';
 import type { BatchLevel, Department, QuestionItem } from '../types/question';
 
-export type ExportFormat = 'xlsx' | 'csv' | 'json' | 'sql' | 'ts';
+export type ExportFormat = 'xlsx' | 'csv' | 'json' | 'r27' | 'sql' | 'ts';
 
 function toSpreadsheetRow(q: QuestionItem) {
   const prompt =
@@ -286,7 +286,7 @@ export async function exportQuestionsDownload(
   }
 ): Promise<void> {
   let blob: Blob;
-  const ext = format;
+  const ext = format === 'r27' ? 'json' : format;
 
   if (options?.useServer || !options?.questions) {
     const qs = new URLSearchParams(options?.queryParams || '');

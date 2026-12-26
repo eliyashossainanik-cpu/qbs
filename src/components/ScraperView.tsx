@@ -39,6 +39,12 @@ import {
 import { QuestionCard } from './QuestionCard';
 import type { ScraperLaunchIntent } from './SourceDirectoryView';
 import { exportQuestionsDownload, type ExportFormat } from '../utils/exportClient';
+import type { ProgressCheckpoint } from '../utils/progressCheckpoint';
+import {
+  readFilesIntoRawEntries,
+  type LoadedFileSummary,
+  type RawExtractedEntry,
+} from '../utils/offlineMerger';
 
 interface ScraperViewProps {
   initialCategory?: ExamCategory;
@@ -46,11 +52,35 @@ interface ScraperViewProps {
   stats: QuestionStats | null;
   questions?: QuestionItem[];
   vaultCount?: number;
+  vaultNote?: string;
+  checkpoint?: ProgressCheckpoint | null;
+  sessionNewCounts?: { total: number; mcq: number; cq: number };
+  collectionEntries?: Array<{
+    id: string;
+    time: string;
+    addedTotal: number;
+    addedMcq: number;
+    addedCq: number;
+    totalAfter: number;
+    label: string;
+  }>;
+  mergedSummary?: { total: number; mcq: number; cq: number; markedPct: number } | null;
   onQuestionsSaved: () => Promise<void>;
   onResetVaultFromServer?: () => Promise<void>;
   onDownloadVaultJson?: () => Promise<void>;
   onViewRecords: () => void;
   onOpenSources: () => void;
+  onOpenMerge?: () => void;
+  onMergeUploadedFiles?: (
+    entries: RawExtractedEntry[],
+    summaries: LoadedFileSummary[]
+  ) => Promise<{
+    addedUnique: number;
+    addedMcq: number;
+    addedCq: number;
+    duplicatesInEntry: number;
+    uniqueTotal: number;
+  }>;
 }
 
 type ScraperTab = 'bulk_bd' | 'feed' | 'site_crawl' | 'deep_crawl' | 'raw';
@@ -155,11 +185,18 @@ export function ScraperView({
   stats,
   questions,
   vaultCount = 0,
+  vaultNote = '',
+  checkpoint = null,
+  sessionNewCounts = { total: 0, mcq: 0, cq: 0 },
+  collectionEntries = [],
+  mergedSummary = null,
   onQuestionsSaved,
   onResetVaultFromServer,
   onDownloadVaultJson,
   onViewRecords,
   onOpenSources,
+  onOpenMerge,
+  onMergeUploadedFiles,
 }: ScraperViewProps) {
   const [activeTab, setActiveTab] = useState<ScraperTab>('bulk_bd');
 
@@ -715,10 +752,29 @@ export function ScraperView({
     setBusy(true);
     setError(null);
     setStatusMsg(null);
-    let totalSaved = 0;
-    let totalParsed = 0;
-    let totalSkipped = 0;
     try {
+      if (onMergeUploadedFiles) {
+        const validFiles = files.filter((f) => {
+          const l = f.name.toLowerCase();
+          return l.endsWith('.json') || l.endsWith('.zip');
+        });
+        if (validFiles.length === 0) {
+          throw new Error('শুধু .json অথবা .zip ফাইল দাও।');
+        }
+        setStatusMsg('Reading file(s) & checking duplicates against your saved bank...');
+        const { entries, summaries } = await readFilesIntoRawEntries(validFiles, (msg) =>
+          setStatusMsg(msg)
+        );
+        const out = await onMergeUploadedFiles(entries, summaries);
+        setStatusMsg(
+          `Imported ${validFiles.length} file(s) into your saved bank: +${out.addedUnique.toLocaleString()} new unique (MCQ +${out.addedMcq.toLocaleString()} · CQ +${out.addedCq.toLocaleString()}), ${out.duplicatesInEntry.toLocaleString()} duplicates skipped. Total saved: ${out.uniqueTotal.toLocaleString()} Qs.`
+        );
+        return;
+      }
+
+      let totalSaved = 0;
+      let totalParsed = 0;
+      let totalSkipped = 0;
       for (const file of files) {
         const rawContent = await file.text();
         const res = await uploadRawInChunks(
@@ -734,10 +790,10 @@ export function ScraperView({
       setStatusMsg(
         `Imported ${files.length} file(s)! +${totalSaved} new verified questions added (${totalParsed} parsed, ${totalSkipped} duplicates skipped).`
       );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to import browser export JSON');
-    } finally {
       if (totalSaved > 0) await onQuestionsSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to import uploaded file(s)');
+    } finally {
       setBusy(false);
     }
   };
@@ -968,69 +1024,196 @@ export function ScraperView({
 
   return (
     <div className="space-y-6">
-      {/* Spreadsheet & Export Bar */}
-      <div className="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3 text-sm">
-          <span className="font-semibold text-slate-900">Collected Bank:</span>
-          <span className="font-mono tabular-nums font-bold text-emerald-700">
-            {stats?.total ?? 0} questions
-          </span>
-          <span aria-hidden="true" className="text-slate-300">
-            ·
-          </span>
-          <button
-            type="button"
-            onClick={onViewRecords}
-            className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-4"
-          >
-            Open Spreadsheet Table
-          </button>
-          <span aria-hidden="true" className="text-slate-300">
-            ·
-          </span>
-          <button
-            type="button"
-            onClick={onOpenSources}
-            className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
-          >
-            <Link2 className="w-3.5 h-3.5" />
-            <span>Browse All Source Links</span>
-          </button>
+      {/* Front-Page Live Collection Overview: Total, MCQ, CQ & New Collection */}
+      <div className="space-y-3">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="bg-white border border-slate-200 rounded-xl px-4 py-3.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+              Collected Bank (Server)
+            </div>
+            <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900">
+              {(stats?.total ?? 0).toLocaleString()}
+            </div>
+            <div className="mt-1 text-[11px] text-emerald-700 font-medium">
+              {vaultNote ? vaultNote : `Browser Saved: ${vaultCount.toLocaleString()} Qs`}
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl px-4 py-3.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700">
+              MCQ Collected
+            </div>
+            <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-700">
+              {(stats?.mcqCount ?? 0).toLocaleString()}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              {mergedSummary
+                ? `Merged MCQ: ${mergedSummary.mcq.toLocaleString()}`
+                : 'Multiple-choice questions'}
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl px-4 py-3.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-indigo-700">
+              CQ / Written Collected
+            </div>
+            <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-indigo-700">
+              {((stats?.cqCount ?? 0) + (stats?.writtenCount ?? 0)).toLocaleString()}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              {mergedSummary
+                ? `Merged CQ: ${mergedSummary.cq.toLocaleString()}`
+                : `CQ ${(stats?.cqCount ?? 0).toLocaleString()} · Written ${(stats?.writtenCount ?? 0).toLocaleString()}`}
+            </div>
+          </div>
+
+          <div className="bg-white border border-amber-200 rounded-xl px-4 py-3.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-amber-700">
+              New Collection (এই সেশন)
+            </div>
+            <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-amber-700">
+              +{sessionNewCounts.total.toLocaleString()}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-600 font-mono tabular-nums">
+              MCQ +{sessionNewCounts.mcq.toLocaleString()} · CQ +{sessionNewCounts.cq.toLocaleString()}
+            </div>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {(
-            [
-              { fmt: 'xlsx', label: 'Excel (.xlsx)', primary: true },
-              { fmt: 'csv', label: 'CSV' },
-              { fmt: 'json', label: 'JSON' },
-              { fmt: 'sql', label: 'SQL' },
-              { fmt: 'ts', label: 'TS' },
-            ] as Array<{ fmt: ExportFormat; label: string; primary?: boolean }>
-          ).map((item) => (
+        {collectionEntries.length > 0 && (
+          <div className="bg-amber-50/60 border border-amber-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
+            <span className="font-semibold text-amber-900 whitespace-nowrap">
+              প্রতি এন্ট্রিতে নতুন সংগ্রহ:
+            </span>
+            {collectionEntries.slice(0, 5).map((entry) => (
+              <span
+                key={entry.id}
+                className="font-mono tabular-nums text-slate-800 whitespace-nowrap"
+              >
+                <span className="text-slate-500">{entry.time}</span>{' '}
+                <strong className="text-emerald-700">+{entry.addedTotal.toLocaleString()}</strong>{' '}
+                <span className="text-slate-500">
+                  (M+{entry.addedMcq.toLocaleString()} · C+{entry.addedCq.toLocaleString()})
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
+
+        {/* Quick Navigation & Export Bar */}
+        <div className="bg-white border border-slate-200 rounded-xl px-5 py-3 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-3 text-sm">
             <button
-              key={item.fmt}
               type="button"
-              onClick={() =>
-                void exportQuestionsDownload(item.fmt, {
-                  useServer: true,
-                }).catch((err) => setError(err instanceof Error ? err.message : 'Export failed'))
-              }
-              className={
-                item.primary
-                  ? 'inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap'
-                  : 'inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap'
-              }
+              onClick={onViewRecords}
+              className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 underline underline-offset-4 cursor-pointer"
             >
-              {item.primary ? (
-                <FileSpreadsheet className="w-3.5 h-3.5" />
-              ) : (
-                <Download className="w-3.5 h-3.5" />
-              )}
-              <span>{item.label}</span>
+              Open Practice &amp; Bank
             </button>
-          ))}
+            <span aria-hidden="true" className="text-slate-300">
+              ·
+            </span>
+            {onOpenMerge && (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenMerge}
+                  className="text-xs font-semibold text-slate-700 hover:text-slate-900 underline underline-offset-4 cursor-pointer"
+                >
+                  Open Merge &amp; Mark
+                </button>
+                <span aria-hidden="true" className="text-slate-300">
+                  ·
+                </span>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={onOpenSources}
+              className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>Browse All Source Links</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {(
+              [
+                { fmt: 'xlsx', label: 'Excel (.xlsx)', primary: true },
+                { fmt: 'csv', label: 'CSV' },
+                { fmt: 'json', label: 'JSON' },
+                { fmt: 'sql', label: 'SQL' },
+                { fmt: 'ts', label: 'TS' },
+              ] as Array<{ fmt: ExportFormat; label: string; primary?: boolean }>
+            ).map((item) => (
+              <button
+                key={item.fmt}
+                type="button"
+                onClick={() =>
+                  void exportQuestionsDownload(item.fmt, {
+                    useServer: true,
+                  }).catch((err) => setError(err instanceof Error ? err.message : 'Export failed'))
+                }
+                className={
+                  item.primary
+                    ? 'inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors whitespace-nowrap cursor-pointer'
+                    : 'inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap cursor-pointer'
+                }
+              >
+                {item.primary ? (
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </div>
         </div>
+
+        {(mergedSummary || checkpoint) && (
+          <div className="bg-slate-900 text-slate-100 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {mergedSummary ? (
+                <>
+                  <span className="font-semibold text-emerald-300">
+                    Saved Merged Bank: {mergedSummary.total.toLocaleString()} Qs
+                  </span>
+                  <span className="text-slate-400">
+                    (MCQ {mergedSummary.mcq.toLocaleString()} · CQ{' '}
+                    {mergedSummary.cq.toLocaleString()} · Marked {mergedSummary.markedPct}%)
+                  </span>
+                </>
+              ) : checkpoint ? (
+                <>
+                  <span className="font-semibold text-emerald-300">
+                    Saved Checkpoint: {checkpoint.totalUnique.toLocaleString()} Qs
+                  </span>
+                  <span className="text-slate-400">
+                    (MCQ {checkpoint.mcqCount.toLocaleString()} · CQ{' '}
+                    {(checkpoint.cqCount + checkpoint.writtenCount).toLocaleString()} · Marked{' '}
+                    {checkpoint.markedPct}%)
+                  </span>
+                </>
+              ) : null}
+              {checkpoint && checkpoint.gapSubjects.length > 0 && (
+                <span className="text-amber-300 font-mono text-[11px]">
+                  · Next gaps: {checkpoint.gapSubjects.slice(0, 4).map((g) => g.subjectId).join(', ')}
+                </span>
+              )}
+            </div>
+            {onOpenMerge && (
+              <button
+                type="button"
+                onClick={onOpenMerge}
+                className="text-[11px] font-semibold text-emerald-300 hover:text-emerald-200 underline cursor-pointer"
+              >
+                Open Merge &amp; Mark
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Main Scraper Engine Workspace */}
@@ -1160,10 +1343,10 @@ export function ScraperView({
 
             <label className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-white text-emerald-950 border border-emerald-300 rounded-lg hover:bg-emerald-100/60 cursor-pointer transition-colors">
               <Upload className="w-3.5 h-3.5" />
-              <span>{busy ? 'Importing...' : '2. Upload Exported .json File(s)'}</span>
+              <span>{busy ? 'Merging...' : '2. Upload .json / .zip (Auto-Dedupe)'}</span>
               <input
                 type="file"
-                accept=".json"
+                accept=".json,.zip"
                 multiple
                 disabled={busy}
                 onChange={handleBrowserExportUpload}

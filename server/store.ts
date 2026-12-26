@@ -18,6 +18,7 @@ import type {
 } from '../src/types/question.ts';
 import { SEED_QUESTIONS } from './seedData.ts';
 import { isHighQualityQuestion, normalizeQuestionTaxonomy } from './taxonomy.ts';
+import { inferParentChapterFromQuestion } from '../src/utils/chapterGroups.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'questions.json');
@@ -26,6 +27,18 @@ const CRAWLED_FILE = path.join(DATA_DIR, 'crawled_urls.json');
 let startupNormalized = false;
 let cachedQuestions: QuestionItem[] | null = null;
 let cachedCrawledUrls: Set<string> | null = null;
+let cachedDedupeKeys: Set<string> | null = null;
+let cachedStats: QuestionStats | null = null;
+let cachedCoverage: CoverageMatrix | null = null;
+let crawledFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let crawledDirty = false;
+
+function getDedupeKeys(): Set<string> {
+  if (!cachedDedupeKeys) {
+    cachedDedupeKeys = new Set(readQuestions().map(normalizeForDedupe));
+  }
+  return cachedDedupeKeys;
+}
 
 function ensureDb(): void {
   if (!fs.existsSync(DATA_DIR)) {
@@ -82,9 +95,12 @@ function readRawQuestions(): QuestionItem[] {
   }
 }
 
-export function writeQuestions(items: QuestionItem[]): void {
+export function writeQuestions(items: QuestionItem[], preserveDedupeCache = false): void {
   ensureDb();
   cachedQuestions = items;
+  cachedStats = null;
+  cachedCoverage = null;
+  if (!preserveDedupeCache) cachedDedupeKeys = null;
   const tmpFile = `${DB_FILE}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(items), 'utf-8');
   fs.renameSync(tmpFile, DB_FILE);
@@ -119,6 +135,20 @@ export function isUrlCrawled(url: string): boolean {
   return cachedCrawledUrls!.has(url);
 }
 
+function flushCrawledUrls(): void {
+  crawledFlushTimer = null;
+  if (!crawledDirty || !cachedCrawledUrls) return;
+  crawledDirty = false;
+  try {
+    ensureDb();
+    const tmpFile = `${CRAWLED_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(Array.from(cachedCrawledUrls)), 'utf-8');
+    fs.renameSync(tmpFile, CRAWLED_FILE);
+  } catch {
+    // retry on next dirty write
+  }
+}
+
 export function markCrawledUrls(urls: string[]): void {
   if (urls.length === 0) return;
   if (!cachedCrawledUrls) readCrawledUrls();
@@ -130,10 +160,10 @@ export function markCrawledUrls(urls: string[]): void {
     }
   }
   if (!changed) return;
-  ensureDb();
-  const tmpFile = `${CRAWLED_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(Array.from(cachedCrawledUrls!)), 'utf-8');
-  fs.renameSync(tmpFile, CRAWLED_FILE);
+  crawledDirty = true;
+  if (!crawledFlushTimer) {
+    crawledFlushTimer = setTimeout(flushCrawledUrls, 30000);
+  }
 }
 
 export function normalizeAndDedupeAll(): {
@@ -169,6 +199,8 @@ export function normalizeAndDedupeAll(): {
       normalized.batch !== item.batch ||
       normalized.department !== item.department ||
       normalized.subject !== item.subject ||
+      normalized.board !== item.board ||
+      normalized.chapter !== item.chapter ||
       normalized.year !== item.year
     ) {
       normalizedCount++;
@@ -211,7 +243,7 @@ export function normalizeAndDedupeAll(): {
 
 export function readQuestions(): QuestionItem[] {
   const raw = readRawQuestions();
-  if (!startupNormalized || raw.some((q) => !q.batch || !q.department)) {
+  if (!startupNormalized) {
     normalizeAndDedupeAll();
     return readRawQuestions();
   }
@@ -221,7 +253,7 @@ export function readQuestions(): QuestionItem[] {
 export interface QuestionFilter {
   batch?: BatchLevel | 'ALL';
   department?: Department | 'ALL';
-  level?: ExamCategory | 'ALL';
+  level?: ExamCategory | 'ALL' | string;
   type?: QuestionType | 'ALL';
   subject?: string;
   chapter?: string;
@@ -250,10 +282,23 @@ export function queryQuestions(filter: QuestionFilter = {}): QuestionItem[] {
       if (filter.batch && filter.batch !== 'ALL' && q.batch !== filter.batch) return false;
       if (filter.department && filter.department !== 'ALL' && q.department !== filter.department)
         return false;
-      if (filter.level && filter.level !== 'ALL' && q.level !== filter.level) return false;
+      if (filter.level && filter.level !== 'ALL') {
+        const levels = String(filter.level)
+          .split(',')
+          .map((l) => l.trim())
+          .filter(Boolean);
+        if (levels.length > 0 && !levels.includes(q.level)) return false;
+      }
       if (filter.type && filter.type !== 'ALL' && q.type !== filter.type) return false;
       if (filter.subject && filter.subject !== 'ALL' && q.subject !== filter.subject) return false;
-      if (filter.chapter && filter.chapter !== 'ALL' && q.chapter !== filter.chapter) return false;
+      if (filter.chapter && filter.chapter !== 'ALL') {
+        if (filter.chapter.startsWith('CHAPTER_NUM:')) {
+          const targetNum = Number(filter.chapter.slice('CHAPTER_NUM:'.length));
+          if (inferParentChapterFromQuestion(q) !== targetNum) return false;
+        } else if (q.chapter !== filter.chapter) {
+          return false;
+        }
+      }
       if (filter.board && filter.board !== 'ALL' && q.board !== filter.board) return false;
       if (filter.year !== undefined && filter.year !== 'ALL' && q.year !== Number(filter.year))
         return false;
@@ -279,7 +324,7 @@ export function queryQuestions(filter: QuestionFilter = {}): QuestionItem[] {
     })
     .sort((a, b) => {
       if (filter.sort === 'newest') {
-        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        return a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0;
       }
       const bDiff =
         (BATCH_SORT_ORDER[a.batch ?? 'HSC'] ?? 9) - (BATCH_SORT_ORDER[b.batch ?? 'HSC'] ?? 9);
@@ -288,10 +333,9 @@ export function queryQuestions(filter: QuestionFilter = {}): QuestionItem[] {
         (DEPT_SORT_ORDER[a.department ?? 'Common'] ?? 9) -
         (DEPT_SORT_ORDER[b.department ?? 'Common'] ?? 9);
       if (dDiff !== 0) return dDiff;
-      const sDiff = a.subject.localeCompare(b.subject);
-      if (sDiff !== 0) return sDiff;
+      if (a.subject !== b.subject) return a.subject < b.subject ? -1 : 1;
       if (b.year !== a.year) return b.year - a.year;
-      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      return a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0;
     });
 
   if (filter.limit && filter.limit > 0) {
@@ -326,7 +370,7 @@ export function saveQuestions(incoming: Omit<QuestionItem, 'id' | 'createdAt'>[]
   total: number;
 } {
   const existing = readQuestions();
-  const seen = new Set(existing.map(normalizeForDedupe));
+  const seen = getDedupeKeys();
   const added: QuestionItem[] = [];
   let skippedDuplicates = 0;
   let rejectedLowQuality = 0;
@@ -353,7 +397,7 @@ export function saveQuestions(incoming: Omit<QuestionItem, 'id' | 'createdAt'>[]
 
   if (added.length > 0) {
     const next = [...added, ...existing];
-    writeQuestions(next);
+    writeQuestions(next, true);
     const newUrls = added
       .map((q) => q.sourceUrl)
       .filter((u): u is string => typeof u === 'string' && u.length > 0);
@@ -424,6 +468,7 @@ export function keepOnlyChorchaQuestions(): {
 }
 
 export function getQuestionStats(): QuestionStats {
+  if (cachedStats) return cachedStats;
   const all = readQuestions();
   const subjectMap = new Map<string, number>();
   const chapterMap = new Map<string, { chapter: string; subject: string; total: number }>();
@@ -460,6 +505,7 @@ export function getQuestionStats(): QuestionStats {
   let cqCount = 0;
   let writtenCount = 0;
 
+  const parentChapterMap = new Map<string, { subject: string; chapterNum: number; total: number }>();
   for (const q of all) {
     const batch = q.batch ?? (q.level === 'SSC' ? 'SSC' : 'HSC');
     const dept = q.department ?? 'Common';
@@ -479,10 +525,17 @@ export function getQuestionStats(): QuestionStats {
       if (existingCh) existingCh.total += 1;
       else chapterMap.set(chKey, { chapter: q.chapter, subject: q.subject, total: 1 });
     }
-    boardMap.set(q.board, (boardMap.get(q.board) ?? 0) + 1);
+    const pNum = inferParentChapterFromQuestion(q);
+    const pKey = `${q.subject}|||${pNum}`;
+    const existingP = parentChapterMap.get(pKey);
+    if (existingP) existingP.total += 1;
+    else parentChapterMap.set(pKey, { subject: q.subject, chapterNum: pNum, total: 1 });
+    if (q.board && q.board.trim()) {
+      boardMap.set(q.board, (boardMap.get(q.board) ?? 0) + 1);
+    }
   }
 
-  return {
+  cachedStats = {
     total: all.length,
     byBatch,
     byDepartment,
@@ -494,14 +547,19 @@ export function getQuestionStats(): QuestionStats {
       .map(([subject, total]) => ({ subject, total }))
       .sort((a, b) => b.total - a.total),
     byChapter: Array.from(chapterMap.values()).sort((a, b) => b.total - a.total),
+    byParentChapter: Array.from(parentChapterMap.values()).sort(
+      (a, b) => a.chapterNum - b.chapterNum || b.total - a.total
+    ),
     byBoard: Array.from(boardMap.entries())
       .map(([board, count]) => ({ board, count }))
       .sort((a, b) => b.count - a.count),
     bySource,
   };
+  return cachedStats;
 }
 
 export function getCoverageMatrix(): CoverageMatrix {
+  if (cachedCoverage) return cachedCoverage;
   const all = readQuestions();
 
   const yearMap = new Map<number, CoverageYearRow>();
@@ -637,13 +695,14 @@ export function getCoverageMatrix(): CoverageMatrix {
     };
   });
 
-  return {
+  cachedCoverage = {
     total: all.length,
     datedTotal,
     undatedCorpusCount,
     years: Array.from(yearMap.values()),
     tracks,
   };
+  return cachedCoverage;
 }
 
 function toSpreadsheetRow(q: QuestionItem) {

@@ -1193,7 +1193,7 @@ function classifyChorchaBadge(
 ): { level: ExamCategory; board: string; year: number; isJobExam: boolean } {
   const b = toAsciiDigits(badge).replace(/\s+/g, ' ').trim();
   if (!b) {
-    return { level: fallbackLevel, board: 'Chorcha Archive', year: 0, isJobExam: false };
+    return { level: fallbackLevel, board: '', year: 0, isJobExam: false };
   }
 
   const isJobExam =
@@ -1332,7 +1332,7 @@ export function extractChorchaQuestionCard(
         level: finalLevel,
         type: 'MCQ',
         subject: subjectHint,
-        chapter: topic || 'Chorcha Question Archive',
+        chapter: topic || '',
         board: finalBoard,
         year: finalYear,
         questionText: qText,
@@ -1366,7 +1366,7 @@ export function extractChorchaQuestionCard(
           level: finalLevel,
           type: 'CQ',
           subject: subjectHint,
-          chapter: topic || 'Chorcha CQ Archive',
+          chapter: topic || '',
           board: finalBoard,
           year: finalYear,
           stem,

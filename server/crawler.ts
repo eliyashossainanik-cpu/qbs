@@ -2196,8 +2196,17 @@ async function fetchChorchaQuestionUrls(
   const kwLower = keyword?.trim().toLowerCase() ?? '';
   const selected: string[] = [];
 
-  for (const u of pool) {
-    if (alreadyVisited.has(u)) continue;
+  const visitedIndices: number[] = [];
+  for (let i = 0; i < pool.length; i++) {
+    if (alreadyVisited.has(pool[i])) visitedIndices.push(i);
+  }
+  const frontierIdx =
+    visitedIndices.length >= 200
+      ? visitedIndices[Math.floor(visitedIndices.length * 0.99)] + 1
+      : 0;
+
+  const tryAddUrl = (u: string): boolean => {
+    if (alreadyVisited.has(u)) return false;
     let decoded = u;
     try {
       decoded = decodeURIComponent(u);
@@ -2205,12 +2214,19 @@ async function fetchChorchaQuestionUrls(
       // keep raw
     }
     if (kwLower) {
-      if (!decoded.toLowerCase().includes(kwLower)) continue;
+      if (!decoded.toLowerCase().includes(kwLower)) return false;
     } else if (scienceOnly && !CHORCHA_SCIENCE_URL_REGEX.test(decoded)) {
-      continue;
+      return false;
     }
     selected.push(u);
-    if (selected.length >= limit) break;
+    return selected.length >= limit;
+  };
+
+  for (let i = frontierIdx; i < pool.length; i++) {
+    if (tryAddUrl(pool[i])) return selected;
+  }
+  for (let i = 0; i < frontierIdx; i++) {
+    if (tryAddUrl(pool[i])) return selected;
   }
 
   return selected;
@@ -2272,7 +2288,7 @@ export async function harvestChorchaPublicArchive(
   let cooldownCycles = 0;
   let stopDueToCooldown = false;
   let activeCooldownPromise: Promise<void> | null = null;
-  let spacingMs = 200;
+  let spacingMs = 300;
   let cleanStreak = 0;
   let lastBackoffAt = 0;
   let nextSlotTime = Date.now();
@@ -2353,7 +2369,7 @@ export async function harvestChorchaPublicArchive(
 
   await runWithConcurrency(
     urls,
-    4,
+    3,
     async (url) => {
       if (signal?.aborted || stopDueToCooldown) return;
       if (isUrlCrawled(url)) {
@@ -2436,10 +2452,10 @@ export async function harvestChorchaPublicArchive(
 
         consecutiveSoftLimits = 0;
         cleanStreak += 1;
-        if (cleanStreak >= 15) {
+        if (cleanStreak >= 25) {
           cleanStreak = 0;
-          const step = Math.max(25, Math.round(spacingMs * 0.15));
-          spacingMs = Math.max(180, spacingMs - step);
+          const step = Math.max(15, Math.round(spacingMs * 0.08));
+          spacingMs = Math.max(250, spacingMs - step);
         }
 
         const extracted = extractChorchaQuestionCard(
@@ -2468,7 +2484,7 @@ export async function harvestChorchaPublicArchive(
           visitedBatch.push(url);
         }
 
-        if (draftBuffer.length >= 10 || visitedBatch.length >= 30) {
+        if (draftBuffer.length >= 20 || visitedBatch.length >= 40) {
           flushBuffers();
         }
 
@@ -2480,7 +2496,7 @@ export async function harvestChorchaPublicArchive(
             url,
             pageIndex: completed,
             totalPages: urls.length,
-            extractedCount: filtered.length,
+            extractedCount: totalExtracted,
             savedCount: totalSaved,
             skippedCount: totalSkipped,
           });
@@ -2662,7 +2678,7 @@ export function startChorchaBackgroundJob(params: {
         chorchaBgState.totalBankCount = ev.totalBankCount;
       }
       if (ev.type === 'page_done' && typeof ev.extractedCount === 'number') {
-        chorchaBgState.extractedCount += ev.extractedCount;
+        chorchaBgState.extractedCount = ev.extractedCount;
       }
       if (ev.type === 'complete' && typeof ev.extractedCount === 'number') {
         chorchaBgState.extractedCount = ev.extractedCount;

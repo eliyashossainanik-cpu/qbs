@@ -50,8 +50,12 @@ export function QuestionCard({
           <span className="font-semibold text-emerald-700">{categoryLabel}</span>
           <span aria-hidden="true">·</span>
           <span className="text-slate-700 font-medium">{question.subject}</span>
-          <span aria-hidden="true">·</span>
-          <span>{question.board}</span>
+          {question.board && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>{question.board}</span>
+            </>
+          )}
           <span aria-hidden="true">·</span>
           <span className="font-mono tabular-nums">{question.year > 0 ? question.year : 'Corpus'}</span>
           <span aria-hidden="true">·</span>
@@ -170,7 +174,7 @@ export function QuestionCard({
               onClick={() => setShowSolution((prev) => !prev)}
               className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:text-emerald-800 transition-colors"
             >
-              <span>{showSolution ? 'Hide Solution' : 'Show Answer & Solution'}</span>
+              <span>{showSolution ? 'Hide Answer' : 'Show Answer'}</span>
               {showSolution ? (
                 <ChevronUp className="w-3.5 h-3.5" />
               ) : (
@@ -198,9 +202,6 @@ export function QuestionCard({
                 সঠিক উত্তর: {BANGLA_OPTION_LABELS[question.correctOptionIndex ?? 0]}){' '}
                 {question.options?.[question.correctOptionIndex ?? 0]}
               </p>
-              {question.explanation && (
-                <p className="text-slate-600 leading-relaxed">{question.explanation}</p>
-              )}
             </div>
           )}
         </div>

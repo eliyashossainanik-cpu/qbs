@@ -1,10 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowUpDown,
+  BookMarked,
+  BookOpen,
   Check,
   Copy,
+  Cpu,
   Download,
+  GraduationCap,
   LayoutGrid,
+  Library,
+  Microscope,
   Search,
   Sparkles,
   Table2,
@@ -28,33 +35,62 @@ import {
 } from '../types/question';
 import { QuestionCard } from './QuestionCard';
 import { exportQuestionsDownload } from '../utils/exportClient';
+import {
+  extractParentChapterNumber,
+  formatParentChapterLabel,
+  inferParentChapterFromQuestion,
+  isTextbookAuthorTag,
+} from '../utils/chapterGroups';
+
+import { GK_AUTO_CHAPTER_NAMES } from '../utils/syllabusMatcher';
 
 interface QuestionBankViewProps {
   questions: QuestionItem[];
   stats: QuestionStats | null;
   loading: boolean;
+  mergedQuestions?: QuestionItem[] | null;
+  mergedStats?: QuestionStats | null;
   onDelete: (id: string) => Promise<void>;
   onToggleVerify: (id: string, verified: boolean) => Promise<void>;
   onGoToScraper: (presetCategory?: ExamCategory) => void;
+  onGoToMerge?: () => void;
 }
 
-type ViewMode = 'spreadsheet' | 'cards';
+type ViewMode = 'spreadsheet' | 'cards' | 'hub';
 type SortKey = 'createdAt' | 'batch' | 'department' | 'level' | 'year' | 'subject' | 'board';
 
 const OPTION_LABELS = ['ক', 'খ', 'গ', 'ঘ'];
 
 export function QuestionBankView({
-  questions,
-  stats,
+  questions: serverPropQuestions,
+  stats: serverPropStats,
   loading,
+  mergedQuestions,
+  mergedStats,
   onDelete,
   onToggleVerify,
   onGoToScraper,
+  onGoToMerge,
 }: QuestionBankViewProps) {
-  const [viewMode, setViewMode] = useState<ViewMode>('spreadsheet');
+  const hasMerged = Boolean(mergedQuestions && mergedQuestions.length > 0);
+  const [dataSource, setDataSource] = useState<'merged' | 'server'>(
+    hasMerged ? 'merged' : 'server'
+  );
+  useEffect(() => {
+    if (hasMerged) setDataSource('merged');
+    else setDataSource('server');
+  }, [hasMerged, mergedQuestions?.length]);
+
+  const isMergedActive = hasMerged && dataSource === 'merged';
+  const questions = isMergedActive && mergedQuestions ? mergedQuestions : serverPropQuestions;
+  const stats = isMergedActive && mergedStats ? mergedStats : serverPropStats;
+
+  const [viewMode, setViewMode] = useState<ViewMode>('hub');
+  const [hubSubView, setHubSubView] = useState<'categories' | 'books'>('categories');
   const [batch, setBatch] = useState<BatchLevel | 'ALL'>('ALL');
   const [department, setDepartment] = useState<Department | 'ALL'>('ALL');
   const [category, setCategory] = useState<ExamCategory | 'ALL'>('ALL');
+  const [trackGroup, setTrackGroup] = useState<'NONE' | 'ACADEMIC' | 'VARSITY'>('NONE');
   const [questionType, setQuestionType] = useState<QuestionType | 'ALL'>('ALL');
   const [subject, setSubject] = useState<string>('ALL');
   const [chapter, setChapter] = useState<string>('ALL');
@@ -75,7 +111,9 @@ export function QuestionBankView({
     const qs = new URLSearchParams();
     if (batch !== 'ALL') qs.set('batch', batch);
     if (department !== 'ALL') qs.set('department', department);
-    if (category !== 'ALL') qs.set('level', category);
+    if (trackGroup === 'ACADEMIC') qs.set('level', 'HSC,SSC');
+    else if (trackGroup === 'VARSITY') qs.set('level', 'DU,RU_CU,Agri,GST');
+    else if (category !== 'ALL') qs.set('level', category);
     if (questionType !== 'ALL') qs.set('type', questionType);
     if (subject !== 'ALL') qs.set('subject', subject);
     if (chapter !== 'ALL') qs.set('chapter', chapter);
@@ -83,9 +121,15 @@ export function QuestionBankView({
     if (year !== 'ALL') qs.set('year', year);
     if (search.trim()) qs.set('search', search.trim());
     return qs.toString();
-  }, [batch, department, category, questionType, subject, chapter, board, year, search]);
+  }, [batch, department, category, trackGroup, questionType, subject, chapter, board, year, search]);
 
   useEffect(() => {
+    if (isMergedActive) {
+      setServerRows(null);
+      setServerTotal(null);
+      setFetchingSlice(false);
+      return;
+    }
     let cancelled = false;
     const timer = setTimeout(async () => {
       setFetchingSlice(true);
@@ -111,7 +155,7 @@ export function QuestionBankView({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [activeQueryString, questions.length, search]);
+  }, [activeQueryString, questions.length, search, isMergedActive]);
 
   const availableSubjects = useMemo(() => {
     const set = new Set<string>();
@@ -145,14 +189,96 @@ export function QuestionBankView({
       .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
   }, [stats, questions, subject]);
 
+  const { groupedParentChapters, unmatchedChapterCount } = useMemo(() => {
+    const counts = new Map<number, number>();
+    let unmatched = 0;
+    const activeLevel = batch !== 'ALL' ? batch : category !== 'ALL' ? category : undefined;
+    const serverParent = stats?.byParentChapter ?? [];
+
+    if (serverParent.length > 0) {
+      for (const row of serverParent) {
+        if (subject !== 'ALL' && row.subject !== subject) continue;
+        if (row.chapterNum > 0) {
+          counts.set(row.chapterNum, (counts.get(row.chapterNum) ?? 0) + row.total);
+        } else {
+          unmatched += row.total;
+        }
+      }
+    } else {
+      const byChapterEntries =
+        (stats?.byChapter ?? []).length > 0
+          ? (stats?.byChapter ?? []).filter((c) => subject === 'ALL' || c.subject === subject)
+          : availableChapters.map((c) => ({ chapter: c.name, subject: subject === 'ALL' ? '' : subject, total: c.total }));
+      for (const ch of byChapterEntries) {
+        const num = ch.chapter
+          ? extractParentChapterNumber(ch.chapter, ch.subject, activeLevel)
+          : 0;
+        if (num > 0) {
+          counts.set(num, (counts.get(num) ?? 0) + ch.total);
+        } else {
+          unmatched += ch.total;
+        }
+      }
+    }
+    const labelSubject = subject === 'ALL' ? undefined : subject;
+    const isGkSubject = Boolean(labelSubject && /\(GK\)|general knowledge/i.test(labelSubject));
+    const grouped = Array.from(counts.entries())
+      .map(([num, total]) => ({
+        num,
+        total,
+        label:
+          isGkSubject && GK_AUTO_CHAPTER_NAMES[num]
+            ? `অধ্যায় ${num} — ${GK_AUTO_CHAPTER_NAMES[num]}`
+            : formatParentChapterLabel(num, labelSubject, activeLevel),
+      }))
+      .sort((a, b) => a.num - b.num);
+    return { groupedParentChapters: grouped, unmatchedChapterCount: unmatched };
+  }, [stats, subject, availableChapters, batch, category]);
+
+  const subjectCards = useMemo(() => {
+    return [...(stats?.bySubject ?? [])].sort((a, b) => b.total - a.total);
+  }, [stats]);
+
   const availableBoards = useMemo(() => {
     const set = new Set<string>();
-    (stats?.byBoard ?? []).forEach((b) => set.add(b.board));
+    (stats?.byBoard ?? []).forEach((b) => {
+      if (b.board && !/^chorcha(\s+question|\s+cq)?\s+archive$/i.test(b.board.trim())) {
+        set.add(b.board);
+      }
+    });
     if (category !== 'ALL') {
       BOARDS_AND_INSTITUTIONS[category].forEach((b) => set.add(b));
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [category, stats]);
+
+  const { textbookBoards, examBoards } = useMemo(() => {
+    const boardCounts = new Map<string, number>();
+    (stats?.byBoard ?? []).forEach((b) => boardCounts.set(b.board, b.count));
+    const books: Array<{ name: string; count: number }> = [];
+    const exams: Array<{ name: string; count: number }> = [];
+    for (const name of availableBoards) {
+      const count = boardCounts.get(name) ?? 0;
+      if (isTextbookAuthorTag(name)) books.push({ name, count });
+      else exams.push({ name, count });
+    }
+    books.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    exams.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    return { textbookBoards: books, examBoards: exams };
+  }, [availableBoards, stats]);
+
+  const hubCounts = useMemo(() => {
+    const academic = (stats?.byCategory?.HSC ?? 0) + (stats?.byCategory?.SSC ?? 0);
+    const books = textbookBoards.reduce((sum, b) => sum + b.count, 0);
+    const engineering = stats?.byCategory?.Engineering ?? 0;
+    const medical = stats?.byCategory?.Medical ?? 0;
+    const varsity =
+      (stats?.byCategory?.DU ?? 0) +
+      (stats?.byCategory?.RU_CU ?? 0) +
+      (stats?.byCategory?.Agri ?? 0) +
+      (stats?.byCategory?.GST ?? 0);
+    return { academic, books, engineering, medical, varsity };
+  }, [stats, textbookBoards]);
 
   const availableYears = useMemo(() => {
     const set = new Set<number>(EXAM_YEARS);
@@ -164,19 +290,61 @@ export function QuestionBankView({
   }, [questions]);
 
   const filteredQuestions = useMemo(() => {
-    const list = serverRows ?? questions.filter((q) => {
-      const qBatch: BatchLevel = q.batch ?? (q.level === 'SSC' ? 'SSC' : 'HSC');
-      const qDept: Department = q.department ?? 'Common';
-      if (batch !== 'ALL' && qBatch !== batch) return false;
-      if (department !== 'ALL' && qDept !== department) return false;
-      if (category !== 'ALL' && q.level !== category) return false;
-      if (questionType !== 'ALL' && q.type !== questionType) return false;
-      if (subject !== 'ALL' && q.subject !== subject) return false;
-      if (chapter !== 'ALL' && q.chapter !== chapter) return false;
-      if (board !== 'ALL' && q.board !== board) return false;
-      if (year !== 'ALL' && q.year !== Number(year)) return false;
-      return true;
-    });
+    const useSearch = search.trim().toLowerCase();
+    const targetChapterNum = chapter.startsWith('CHAPTER_NUM:')
+      ? Number(chapter.slice('CHAPTER_NUM:'.length))
+      : null;
+
+    const list =
+      !isMergedActive && serverRows
+        ? serverRows
+        : questions.filter((q) => {
+            const qBatch: BatchLevel = q.batch ?? (q.level === 'SSC' ? 'SSC' : 'HSC');
+            const qDept: Department = q.department ?? 'Common';
+            if (batch !== 'ALL' && qBatch !== batch) return false;
+            if (department !== 'ALL' && qDept !== department) return false;
+            if (trackGroup === 'ACADEMIC' && q.level !== 'HSC' && q.level !== 'SSC') return false;
+            if (
+              trackGroup === 'VARSITY' &&
+              q.level !== 'DU' &&
+              q.level !== 'RU_CU' &&
+              q.level !== 'Agri' &&
+              q.level !== 'GST'
+            ) {
+              return false;
+            }
+            if (trackGroup === 'NONE' && category !== 'ALL' && q.level !== category) return false;
+            if (questionType !== 'ALL' && q.type !== questionType) return false;
+            if (subject !== 'ALL' && q.subject !== subject) return false;
+            if (chapter !== 'ALL') {
+              if (targetChapterNum !== null) {
+                const fastNumMatch = q.chapter.match(/^(\d{1,2})\.\s/);
+                const qChNum = fastNumMatch
+                  ? Number(fastNumMatch[1])
+                  : isMergedActive
+                    ? 0
+                    : inferParentChapterFromQuestion(q);
+                if (qChNum !== targetChapterNum) return false;
+              } else if (q.chapter !== chapter) {
+                return false;
+              }
+            }
+            if (board !== 'ALL' && q.board !== board) return false;
+            if (year !== 'ALL' && q.year !== Number(year)) return false;
+            if (useSearch) {
+              const hay = `${q.questionText ?? ''} ${q.stem ?? ''} ${q.writtenPrompt ?? ''} ${q.chapter} ${q.subject}`.toLowerCase();
+              if (!hay.includes(useSearch)) return false;
+            }
+            return true;
+          });
+
+    // Skip expensive localeCompare sort on huge in-memory merged lists (> 8,000 items)
+    if (isMergedActive && list.length > 8000) {
+      if (sortKey === 'year') {
+        return [...list].sort((a, b) => (sortAsc ? a.year - b.year : b.year - a.year));
+      }
+      return list;
+    }
 
     return [...list].sort((a, b) => {
       let cmp = 0;
@@ -191,11 +359,27 @@ export function QuestionBankView({
       else if (sortKey === 'level') cmp = a.level.localeCompare(b.level);
       else if (sortKey === 'subject') {
         cmp = a.subject.localeCompare(b.subject) || b.year - a.year;
-      } else if (sortKey === 'board') cmp = a.board.localeCompare(b.board);
+      } else if (sortKey === 'board') cmp = (a.board ?? '').localeCompare(b.board ?? '');
       else cmp = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
       return sortAsc ? cmp : -cmp;
     });
-  }, [serverRows, questions, batch, department, category, questionType, subject, chapter, board, year, sortKey, sortAsc]);
+  }, [
+    isMergedActive,
+    serverRows,
+    questions,
+    batch,
+    department,
+    category,
+    trackGroup,
+    questionType,
+    subject,
+    chapter,
+    board,
+    year,
+    search,
+    sortKey,
+    sortAsc,
+  ]);
 
   const totalPages = Math.max(1, Math.ceil(filteredQuestions.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -230,6 +414,7 @@ export function QuestionBankView({
   };
 
   const handleCategoryChange = (next: ExamCategory | 'ALL') => {
+    setTrackGroup('NONE');
     setCategory(next);
     setSubject('ALL');
     setChapter('ALL');
@@ -324,6 +509,68 @@ export function QuestionBankView({
 
   return (
     <div className="space-y-5">
+      {/* Data Source Switcher: Auto-activated when Merged Bank is loaded */}
+      {hasMerged && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-emerald-900 font-medium">
+            {isMergedActive ? (
+              <span>
+                <strong>Merged Auto-Marked Bank</strong> চালু আছে — সব MCQ ও CQ এখানেই সাজানো।
+              </span>
+            ) : (
+              <span>সার্ভারের ডেটাবেস দেখানো হচ্ছে।</span>
+            )}
+          </div>
+          <div className="flex items-center gap-1 p-0.5 bg-white border border-emerald-200 rounded-lg">
+            <button
+              type="button"
+              onClick={() => {
+                setDataSource('merged');
+                setSubject('ALL');
+                setChapter('ALL');
+                setPage(1);
+              }}
+              className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                isMergedActive
+                  ? 'bg-emerald-700 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Merged: MCQ {(mergedStats?.mcqCount ?? 0).toLocaleString()} · CQ{' '}
+              {((mergedStats?.cqCount ?? 0) + (mergedStats?.writtenCount ?? 0)).toLocaleString()}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDataSource('server');
+                setSubject('ALL');
+                setChapter('ALL');
+                setPage(1);
+              }}
+              className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                !isMergedActive
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Server: MCQ {(serverPropStats?.mcqCount ?? 0).toLocaleString()} · CQ{' '}
+              {((serverPropStats?.cqCount ?? 0) + (serverPropStats?.writtenCount ?? 0)).toLocaleString()}
+            </button>
+          </div>
+        </div>
+      )}
+      {!hasMerged && onGoToMerge && (
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={onGoToMerge}
+            className="text-xs font-medium text-emerald-700 hover:text-emerald-900 underline cursor-pointer"
+          >
+            + পিসির JSON / ZIP লোড করে অটো-মার্কড ব্যাংক দেখো (Merge &amp; Mark)
+          </button>
+        </div>
+      )}
+
       {/* Batch + Dept + Track Bar & Spreadsheet Export Controls */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3.5">
         {/* Row 1: Batch & Department Segmented Filters + View/Export Controls */}
@@ -398,6 +645,21 @@ export function QuestionBankView({
             <div className="flex items-center p-0.5 bg-slate-100 rounded-lg mr-1">
               <button
                 type="button"
+                onClick={() => {
+                  setViewMode('hub');
+                  setHubSubView('categories');
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  viewMode === 'hub'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>Practice Hub</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setViewMode('spreadsheet')}
                 className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                   viewMode === 'spreadsheet'
@@ -469,7 +731,7 @@ export function QuestionBankView({
             type="button"
             onClick={() => handleCategoryChange('ALL')}
             className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-              category === 'ALL'
+              trackGroup === 'NONE' && category === 'ALL'
                 ? 'bg-slate-900 text-white'
                 : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
             }`}
@@ -484,7 +746,7 @@ export function QuestionBankView({
                 type="button"
                 onClick={() => handleCategoryChange(cat.id)}
                 className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                  category === cat.id
+                  trackGroup === 'NONE' && category === cat.id
                     ? 'bg-emerald-700 text-white'
                     : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                 }`}
@@ -536,28 +798,55 @@ export function QuestionBankView({
             }}
             className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-600"
           >
-            <option value="ALL">All Chapters ({availableChapters.length})</option>
-            {availableChapters.map((ch) => (
-              <option key={ch.name} value={ch.name}>
-                {ch.name} ({ch.total})
-              </option>
-            ))}
+            <option value="ALL">
+              All Chapters ({groupedParentChapters.length > 0 ? `${groupedParentChapters.length} grouped · ` : ''}{availableChapters.length} topics)
+            </option>
+            {groupedParentChapters.length > 0 && (
+              <optgroup label="মূল অধ্যায় (3.1, 3.2, 3.3 সব একসাথে)">
+                {groupedParentChapters.map((g) => (
+                  <option key={`CHAPTER_NUM:${g.num}`} value={`CHAPTER_NUM:${g.num}`}>
+                    {g.label} ({g.total})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            <optgroup label="সাব-টপিক / সেকশন">
+              {availableChapters.map((ch) => (
+                <option key={ch.name} value={ch.name}>
+                  {ch.name} ({ch.total})
+                </option>
+              ))}
+            </optgroup>
           </select>
 
           <select
             value={board}
             onChange={(e) => {
               setBoard(e.target.value);
+              if (isTextbookAuthorTag(e.target.value)) {
+                setViewMode('cards');
+              }
               setPage(1);
             }}
             className="px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-600/20 focus:border-emerald-600"
           >
-            <option value="ALL">All Boards / Units</option>
-            {availableBoards.map((b) => (
-              <option key={b} value={b}>
-                {b}
-              </option>
-            ))}
+            <option value="ALL">All Boards / Books ({textbookBoards.length} books)</option>
+            {textbookBoards.length > 0 && (
+              <optgroup label="মূল বই / লেখক (Practice)">
+                {textbookBoards.map((b) => (
+                  <option key={b.name} value={b.name}>
+                    {b.name} ({b.count})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            <optgroup label="বোর্ড / বিশ্ববিদ্যালয় / প্রতিষ্ঠান">
+              {examBoards.map((b) => (
+                <option key={b.name} value={b.name}>
+                  {b.name} {b.count > 0 ? `(${b.count})` : ''}
+                </option>
+              ))}
+            </optgroup>
           </select>
 
           <div className="flex items-center gap-2">
@@ -599,13 +888,19 @@ export function QuestionBankView({
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 px-1">
         <div className="flex items-center gap-3">
           <span className="font-mono tabular-nums">
-            Showing {pagedQuestions.length} of {serverTotal ?? filteredQuestions.length} matching (
-            {stats?.total ?? questions.length} total in DB)
+            Showing {pagedQuestions.length.toLocaleString()} of{' '}
+            {(!isMergedActive && serverTotal !== null
+              ? serverTotal
+              : filteredQuestions.length
+            ).toLocaleString()}{' '}
+            matching ({(stats?.total ?? questions.length).toLocaleString()}{' '}
+            {isMergedActive ? 'in Merged Bank' : 'total in DB'})
             {fetchingSlice ? ' · refreshing...' : ''}
           </span>
           {(batch !== 'ALL' ||
             department !== 'ALL' ||
             category !== 'ALL' ||
+            trackGroup !== 'NONE' ||
             subject !== 'ALL' ||
             chapter !== 'ALL' ||
             board !== 'ALL' ||
@@ -618,6 +913,7 @@ export function QuestionBankView({
                 setBatch('ALL');
                 setDepartment('ALL');
                 setCategory('ALL');
+                setTrackGroup('NONE');
                 setSubject('ALL');
                 setChapter('ALL');
                 setBoard('ALL');
@@ -659,7 +955,306 @@ export function QuestionBankView({
       </div>
 
       {/* Main Data Surface */}
-      {loading ? (
+      {viewMode === 'hub' ? (
+        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              {(hubSubView === 'books' || subject !== 'ALL') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (hubSubView === 'books') setHubSubView('categories');
+                    else {
+                      setSubject('ALL');
+                      setChapter('ALL');
+                    }
+                  }}
+                  className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 transition-colors cursor-pointer"
+                  aria-label="Back"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+              )}
+              <div>
+                <h3 className="text-lg font-bold text-slate-900">
+                  {hubSubView === 'books'
+                    ? `${subject !== 'ALL' ? `${subject} · ` : ''}মূলবই (Main Book)`
+                    : subject !== 'ALL'
+                      ? subject
+                      : 'প্র্যাকটিস হাব (RESTART 27 সিলেবাস অনুযায়ী সাজানো)'}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {hubSubView === 'books'
+                    ? 'বই / লেখক বেছে নিলেই অনুশীলন প্রশ্নগুলো কার্ড ভিউতে খুলে যাবে'
+                    : subject !== 'ALL'
+                      ? 'নিচে যে কোনো অফিসিয়াল অধ্যায় বেছে নিয়ে সরাসরি প্র্যাকটিস শুরু করো'
+                      : 'প্রথমে নিচ থেকে একটি বিষয় বা উপরের যে কোনো ক্যাটাগরি বেছে নাও'}
+                </p>
+              </div>
+            </div>
+            {subject !== 'ALL' && groupedParentChapters.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
+                <span className="text-emerald-800 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-lg">
+                  {groupedParentChapters.length} টি অধ্যায় সাজানো
+                </span>
+                {unmatchedChapterCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setChapter('CHAPTER_NUM:0');
+                      setViewMode('cards');
+                      setPage(1);
+                    }}
+                    className="text-amber-800 bg-amber-50 border border-amber-200 px-3 py-1 rounded-lg hover:bg-amber-100 cursor-pointer"
+                  >
+                    অন্যান্য / Mixed: {unmatchedChapterCount.toLocaleString()}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {hubSubView === 'categories' ? (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCategory('ALL');
+                    setTrackGroup('ACADEMIC');
+                    setBoard('ALL');
+                    setViewMode('cards');
+                    setPage(1);
+                  }}
+                  className="group relative overflow-hidden rounded-2xl p-5 text-left bg-gradient-to-br from-amber-500 to-yellow-600 text-white shadow-sm hover:shadow-md transition-all cursor-pointer"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <h4 className="text-xl font-bold tracking-tight">একাডেমিক</h4>
+                      <p className="text-[11px] text-amber-50/90">HSC ও SSC বোর্ড</p>
+                    </div>
+                    <Library className="w-5 h-5 opacity-90 shrink-0" />
+                  </div>
+                  <div className="mt-4 inline-flex items-center px-2.5 py-0.5 rounded-lg bg-white text-amber-900 text-xs font-mono font-bold tabular-nums">
+                    {hubCounts.academic.toLocaleString()}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setHubSubView('books')}
+                  className="group relative overflow-hidden rounded-2xl p-5 text-left bg-gradient-to-br from-purple-700 to-indigo-800 text-white shadow-sm hover:shadow-md transition-all cursor-pointer"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <h4 className="text-xl font-bold tracking-tight">মূলবই</h4>
+                      <p className="text-[11px] text-purple-100/90">
+                        {textbookBoards.length} লেখক / বই
+                      </p>
+                    </div>
+                    <BookMarked className="w-5 h-5 opacity-90 shrink-0" />
+                  </div>
+                  <div className="mt-4 inline-flex items-center px-2.5 py-0.5 rounded-lg bg-white text-purple-900 text-xs font-mono font-bold tabular-nums">
+                    {hubCounts.books.toLocaleString()}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTrackGroup('NONE');
+                    setCategory('Engineering');
+                    setBoard('ALL');
+                    setViewMode('cards');
+                    setPage(1);
+                  }}
+                  className="group relative overflow-hidden rounded-2xl p-5 text-left bg-gradient-to-br from-rose-800 to-red-900 text-white shadow-sm hover:shadow-md transition-all cursor-pointer"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <h4 className="text-xl font-bold tracking-tight">ইঞ্জিনিয়ারিং</h4>
+                      <p className="text-[11px] text-rose-100/90">BUET, CUET, KUET, RUET</p>
+                    </div>
+                    <Cpu className="w-5 h-5 opacity-90 shrink-0" />
+                  </div>
+                  <div className="mt-4 inline-flex items-center px-2.5 py-0.5 rounded-lg bg-white text-rose-900 text-xs font-mono font-bold tabular-nums">
+                    {hubCounts.engineering.toLocaleString()}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTrackGroup('NONE');
+                    setCategory('Medical');
+                    setBoard('ALL');
+                    setViewMode('cards');
+                    setPage(1);
+                  }}
+                  className="group relative overflow-hidden rounded-2xl p-5 text-left bg-gradient-to-br from-blue-600 to-indigo-700 text-white shadow-sm hover:shadow-md transition-all cursor-pointer"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <h4 className="text-xl font-bold tracking-tight">মেডিকেল</h4>
+                      <p className="text-[11px] text-blue-100/90">MBBS, BDS ও AFMC</p>
+                    </div>
+                    <Microscope className="w-5 h-5 opacity-90 shrink-0" />
+                  </div>
+                  <div className="mt-4 inline-flex items-center px-2.5 py-0.5 rounded-lg bg-white text-blue-900 text-xs font-mono font-bold tabular-nums">
+                    {hubCounts.medical.toLocaleString()}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCategory('ALL');
+                    setTrackGroup('VARSITY');
+                    setBoard('ALL');
+                    setViewMode('cards');
+                    setPage(1);
+                  }}
+                  className="group relative overflow-hidden rounded-2xl p-5 text-left bg-gradient-to-br from-emerald-600 to-teal-700 text-white shadow-sm hover:shadow-md transition-all cursor-pointer"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="space-y-1">
+                      <h4 className="text-xl font-bold tracking-tight">ভার্সিটি &apos;ক&apos;</h4>
+                      <p className="text-[11px] text-emerald-50/90">DU, RU, CU, Agri ও GST</p>
+                    </div>
+                    <GraduationCap className="w-5 h-5 opacity-90 shrink-0" />
+                  </div>
+                  <div className="mt-4 inline-flex items-center px-2.5 py-0.5 rounded-lg bg-white text-emerald-900 text-xs font-mono font-bold tabular-nums">
+                    {hubCounts.varsity.toLocaleString()}
+                  </div>
+                </button>
+              </div>
+
+              {/* Drill-down: Subjects -> Official Chapters */}
+              <div className="pt-5 border-t border-slate-100 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-sm font-bold text-slate-900">
+                    {subject === 'ALL'
+                      ? '১) বিষয় বেছে নাও (Subject-wise)'
+                      : `২) অধ্যায় বেছে নাও — ${subject}`}
+                  </h4>
+                  {subject !== 'ALL' && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChapter('ALL');
+                          setViewMode('cards');
+                          setPage(1);
+                        }}
+                        className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+                      >
+                        এই বিষয়ের সব প্রশ্ন দেখো →
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {subject === 'ALL' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+                    {subjectCards.map((s) => (
+                      <button
+                        key={s.subject}
+                        type="button"
+                        onClick={() => {
+                          setSubject(s.subject);
+                          setChapter('ALL');
+                          setPage(1);
+                        }}
+                        className="text-left p-4 rounded-xl border border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/40 transition-all cursor-pointer flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-slate-900 truncate">
+                            {s.subject}
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
+                            অধ্যায় তালিকা দেখতে ক্লিক করো
+                          </div>
+                        </div>
+                        <span className="font-mono tabular-nums text-xs font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-1 rounded-md shrink-0">
+                          {s.total.toLocaleString()}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                    {groupedParentChapters.map((g) => (
+                      <button
+                        key={`hub-ch-${g.num}`}
+                        type="button"
+                        onClick={() => {
+                          setChapter(`CHAPTER_NUM:${g.num}`);
+                          setViewMode('cards');
+                          setPage(1);
+                        }}
+                        className="text-left p-4 rounded-xl border border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/40 transition-all cursor-pointer flex items-start justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-slate-900 leading-snug">
+                            {g.label}
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-1">
+                            প্র্যাকটিস কার্ড খুলতে ক্লিক করো →
+                          </div>
+                        </div>
+                        <span className="font-mono tabular-nums text-xs font-bold text-slate-900 bg-slate-100 px-2.5 py-1 rounded-md shrink-0">
+                          {g.total.toLocaleString()}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : textbookBoards.length === 0 ? (
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-10 text-center text-sm text-slate-600">
+              বর্তমান ডেটাবেসে এখনো কোনো লেখক/মূলবই ট্যাগযুক্ত প্রশ্ন পাওয়া যায়নি।
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {textbookBoards.map((book, idx) => {
+                const palettes = [
+                  'from-stone-50 to-amber-50 border-amber-200 text-rose-800',
+                  'from-emerald-50 to-teal-50 border-emerald-200 text-emerald-900',
+                  'from-sky-50 to-indigo-50 border-sky-200 text-indigo-900',
+                  'from-purple-50 to-fuchsia-50 border-purple-200 text-purple-900',
+                ];
+                const tone = palettes[idx % palettes.length];
+                return (
+                  <button
+                    key={book.name}
+                    type="button"
+                    onClick={() => {
+                      setTrackGroup('NONE');
+                      setCategory('ALL');
+                      setBoard(book.name);
+                      setViewMode('cards');
+                      setPage(1);
+                    }}
+                    className={`rounded-2xl border bg-gradient-to-br p-5 text-left hover:shadow-md transition-all cursor-pointer ${tone}`}
+                  >
+                    <div className="bg-white/95 rounded-xl px-4 py-4 text-center shadow-xs border border-white">
+                      <div className="text-xl font-bold tracking-tight">{book.name}</div>
+                      <div className="text-xs text-slate-500 mt-1">অনুশীলন প্রশ্ন</div>
+                    </div>
+                    <div className="mt-4 flex items-center justify-between text-xs font-mono">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white text-slate-900 font-bold tabular-nums shadow-xs">
+                        {book.count.toLocaleString()} প্রশ্ন
+                      </span>
+                      <span className="font-semibold opacity-80">প্র্যাকটিস →</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : loading ? (
         <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-500">
           Loading spreadsheet rows...
         </div>
@@ -762,9 +1357,6 @@ export function QuestionBankView({
                   <th className="py-2.5 px-3 border-r border-slate-200 min-w-[140px]">Option C (গ)</th>
                   <th className="py-2.5 px-3 border-r border-slate-200 min-w-[140px]">Option D (ঘ)</th>
                   <th className="py-2.5 px-3 border-r border-slate-200 min-w-[140px]">Answer</th>
-                  <th className="py-2.5 px-3 border-r border-slate-200 min-w-[220px]">
-                    Explanation / Solution
-                  </th>
                   <th className="py-2.5 px-3 border-r border-slate-200 whitespace-nowrap">Source</th>
                   <th className="py-2.5 px-2.5 text-center whitespace-nowrap">Del</th>
                 </tr>
@@ -788,14 +1380,6 @@ export function QuestionBankView({
                       : q.type === 'CQ'
                         ? 'CQ (ক-ঘ)'
                         : `${q.writtenMarks ?? 10} Marks`;
-                  const solutionText =
-                    q.type === 'MCQ'
-                      ? q.explanation ?? '—'
-                      : q.type === 'CQ'
-                        ? (q.subQuestions ?? [])
-                            .map((s) => `${s.label}: ${s.answer}`)
-                            .join(' | ')
-                        : q.writtenAnswer ?? '—';
 
                   return (
                     <tr key={q.id} className="hover:bg-emerald-50/30 transition-colors align-top">
@@ -815,7 +1399,7 @@ export function QuestionBankView({
                         {q.year > 0 ? q.year : 'Corpus'}
                       </td>
                       <td className="py-2 px-3 border-r border-slate-100 whitespace-nowrap text-slate-700">
-                        {q.board}
+                        {q.board || '—'}
                       </td>
                       <td className="py-2 px-3 border-r border-slate-100 font-mono text-slate-600 whitespace-nowrap">
                         {q.level}
@@ -859,9 +1443,6 @@ export function QuestionBankView({
                       </td>
                       <td className="py-2 px-3 border-r border-slate-100 font-medium text-emerald-800 bg-emerald-50/30 max-w-[190px]">
                         <div className="line-clamp-2">{answerText}</div>
-                      </td>
-                      <td className="py-2 px-3 border-r border-slate-100 text-slate-600 max-w-[260px]">
-                        <div className="line-clamp-2">{solutionText}</div>
                       </td>
                       <td className="py-2 px-3 border-r border-slate-100 whitespace-nowrap">
                         {q.sourceUrl ? (

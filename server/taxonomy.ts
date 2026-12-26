@@ -457,8 +457,15 @@ export function normalizeQuestionTaxonomy<
       : undefined;
   const department = validExplicitDept || inferDepartment(subject, item.level, item.board);
 
+  const rawBoard = (item.board ?? '').trim();
+  const board = /^(chorcha(\s+question|\s+cq)?\s+archive)$/i.test(rawBoard) ? '' : rawBoard;
+  const rawChapter = (item.chapter ?? '').trim();
+  const chapter = /^(chorcha(\s+question|\s+cq)?\s+archive)$/i.test(rawChapter) ? '' : rawChapter;
+
   return {
     ...item,
+    board,
+    chapter,
     year,
     subject,
     batch,

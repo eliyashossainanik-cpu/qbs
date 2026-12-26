@@ -9,6 +9,7 @@ import {
   normalizeAndDedupeAll,
   queryQuestions,
   queryQuestionsPaginated,
+  readQuestions,
   saveQuestions,
   toCsv,
   toExcelWorkbook,
@@ -38,6 +39,11 @@ import {
   type MegaHarvestPreset,
 } from './server/crawler.ts';
 import type { BatchLevel, Department, ExamCategory, QuestionType } from './src/types/question.ts';
+import {
+  extractParentChapterNumber,
+  resolveQuestionSyllabus,
+} from './src/utils/chapterGroups.ts';
+import { getCandidateSubjectIds } from './src/utils/syllabusMatcher.ts';
 
 const app = express();
 const PORT = 3000;
@@ -78,6 +84,28 @@ app.get('/api/questions', (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load questions' });
+  }
+});
+
+// Fast unsorted raw chunk endpoint for reliable browser IndexedDB backup & merging
+app.get('/api/questions/chunk', (req, res) => {
+  try {
+    const all = readQuestions();
+    const offsetRaw = Number(req.query.offset ?? 0);
+    const limitRaw = Number(req.query.limit ?? 2000);
+    const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? Math.floor(offsetRaw) : 0;
+    const limit =
+      Number.isFinite(limitRaw) && limitRaw > 0
+        ? Math.min(Math.floor(limitRaw), 5000)
+        : 2000;
+    res.json({
+      total: all.length,
+      offset,
+      limit,
+      questions: all.slice(offset, offset + limit),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to read chunk' });
   }
 });
 
@@ -169,24 +197,189 @@ app.get('/api/export', (req, res) => {
       return res.send(ts);
     }
 
-    const normalizedForJson = items.map((q) => ({
-      ...q,
-      questionText: q.questionText ?? q.stem ?? q.writtenPrompt ?? '',
-      options: q.options ?? [],
-      correctOptionIndex: typeof q.correctOptionIndex === 'number' ? q.correctOptionIndex : -1,
-      explanation: q.explanation ?? '',
-      subject: q.subject ?? '',
-      chapter: q.chapter ?? '',
-      board: q.board ?? '',
-      year: q.year ?? 0,
-      sourceUrl: q.sourceUrl ?? '',
-    }));
+    if (format === 'r27') {
+      const r27Items = items
+        .filter((q) => q.type === 'MCQ' && (q.questionText ?? '').trim().length > 0)
+        .map((q) => {
+          const syllabusLevel = q.level === 'SSC' ? 'ssc' : 'hsc';
+          const match = resolveQuestionSyllabus(
+            q.questionText ?? q.stem ?? q.writtenPrompt ?? '',
+            q.options,
+            q.chapter,
+            q.subject,
+            syllabusLevel
+          );
+          const explicitNum = extractParentChapterNumber(q.chapter, q.subject, syllabusLevel);
+          const candidates = getCandidateSubjectIds(q.subject, syllabusLevel);
+          const r27SubjectId =
+            match && (!match.crossSubject || candidates.length === 0)
+              ? match.subjectId
+              : candidates[0] ?? match?.subjectId ?? 'gk';
+          const chapterNumber = explicitNum > 0 ? explicitNum : (match?.chapterNum ?? 0);
+          return {
+            level: q.level,
+            type: 'MCQ' as const,
+            department: q.department ?? 'Common',
+            subject: q.subject ?? '',
+            r27SubjectId,
+            chapter: q.chapter ?? '',
+            chapterNumber,
+            r27ChapterName: match?.chapterName ?? '',
+            board: q.board ?? '',
+            year: Number.isInteger(q.year) && q.year > 0 ? q.year : 0,
+            questionText: q.questionText ?? '',
+            options: Array.isArray(q.options) ? q.options : [],
+            correctOptionIndex: typeof q.correctOptionIndex === 'number' ? q.correctOptionIndex : 0,
+            explanation: q.explanation ?? '',
+            sourceUrl: q.sourceUrl ?? '',
+          };
+        });
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="r27-incoming-${Date.now()}.json"`);
+      return res.send(JSON.stringify(r27Items, null, 2));
+    }
+
+    const normalizedForJson = items.map((q) => {
+      const syllabusLevel = q.level === 'SSC' ? 'ssc' : 'hsc';
+      const match = resolveQuestionSyllabus(
+        q.questionText ?? q.stem ?? q.writtenPrompt ?? '',
+        q.options,
+        q.chapter,
+        q.subject,
+        syllabusLevel
+      );
+      const explicitNum = extractParentChapterNumber(q.chapter, q.subject, syllabusLevel);
+      const candidates = getCandidateSubjectIds(q.subject, syllabusLevel);
+      const r27SubjectId =
+        match && (!match.crossSubject || candidates.length === 0)
+          ? match.subjectId
+          : candidates[0] ?? match?.subjectId ?? 'gk';
+      const chapterNumber = explicitNum > 0 ? explicitNum : (match?.chapterNum ?? 0);
+      return {
+        ...q,
+        questionText: q.questionText ?? q.stem ?? q.writtenPrompt ?? '',
+        options: q.options ?? [],
+        correctOptionIndex: typeof q.correctOptionIndex === 'number' ? q.correctOptionIndex : -1,
+        explanation: q.explanation ?? '',
+        subject: q.subject ?? '',
+        r27SubjectId,
+        chapter: q.chapter ?? '',
+        chapterNumber,
+        r27ChapterName: match?.chapterName ?? '',
+        board: q.board ?? '',
+        year: q.year ?? 0,
+        sourceUrl: q.sourceUrl ?? '',
+      };
+    });
 
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="boardbank-qbank.json"');
     return res.send(JSON.stringify(normalizedForJson, null, 2));
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Export failed' });
+  }
+});
+
+// RESTART 27 status (safe metadata only — never exposes tokens)
+app.get('/api/r27/status', (_req, res) => {
+  const tokenConfigured = Boolean(process.env.GITHUB_TOKEN && process.env.GITHUB_TOKEN.trim());
+  const repo = (process.env.R27_GITHUB_REPO || 'eliyashossainanik-cpu/r27-qbank-auto').trim();
+  const prefixes = (process.env.R27_ALLOWED_SOURCE_PREFIXES || 'own:')
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  return res.json({ tokenConfigured, repo, allowedSourcePrefixes: prefixes });
+});
+
+// Push permitted MCQ questions (matching R27_ALLOWED_SOURCE_PREFIXES) to GitHub incoming/*.json
+app.post('/api/r27/push', async (req, res) => {
+  try {
+    const token = (process.env.GITHUB_TOKEN || '').trim();
+    if (!token) {
+      return res.status(400).json({
+        error:
+          'GITHUB_TOKEN is not configured in server secrets (.env). Add a fine-grained token with Contents read/write for the target repo.',
+      });
+    }
+
+    const repo = (process.env.R27_GITHUB_REPO || 'eliyashossainanik-cpu/r27-qbank-auto').trim();
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+      return res.status(400).json({ error: 'Invalid R27_GITHUB_REPO format (expected owner/repo).' });
+    }
+
+    const prefixes = (process.env.R27_ALLOWED_SOURCE_PREFIXES || 'own:')
+      .split(',')
+      .map((p) => p.trim().toLowerCase())
+      .filter(Boolean);
+
+    const { subject, chapter, board, year, level } = (req.body ?? {}) as Record<string, unknown>;
+    const rawItems = queryQuestions({
+      level: typeof level === 'string' && level ? (level as ExamCategory | 'ALL') : 'ALL',
+      subject: typeof subject === 'string' && subject ? subject : 'ALL',
+      chapter: typeof chapter === 'string' && chapter ? chapter : 'ALL',
+      board: typeof board === 'string' && board ? board : 'ALL',
+      year: typeof year === 'number' ? year : 'ALL',
+      type: 'MCQ',
+    });
+
+    const permitted = rawItems
+      .filter((q) => {
+        if (q.type !== 'MCQ' || !(q.questionText ?? '').trim()) return false;
+        const src = (q.sourceUrl ?? '').trim().toLowerCase();
+        if (!src) return false;
+        return prefixes.some((prefix) => src.startsWith(prefix));
+      })
+      .map((q) => ({
+        level: q.level,
+        type: 'MCQ' as const,
+        department: q.department ?? 'Common',
+        subject: q.subject ?? '',
+        chapter: q.chapter ?? '',
+        board: q.board ?? '',
+        year: Number.isInteger(q.year) && q.year > 0 ? q.year : 0,
+        questionText: q.questionText ?? '',
+        options: Array.isArray(q.options) ? q.options : [],
+        correctOptionIndex: typeof q.correctOptionIndex === 'number' ? q.correctOptionIndex : 0,
+        explanation: q.explanation ?? '',
+        sourceUrl: q.sourceUrl ?? '',
+      }));
+
+    if (permitted.length === 0) {
+      return res.status(400).json({
+        error: `No MCQ items matched permitted sourceUrl prefixes (${prefixes.join(', ')}). Per RESTART 27 guide Section 6, only own or permitted sources (not scraped third-party question banks) may be auto-pushed.`,
+      });
+    }
+
+    const filePath = `incoming/${Date.now()}.json`;
+    const ghRes = await fetch(`https://api.github.com/repos/${repo}/contents/${filePath}`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'BoardBank-BD',
+      },
+      body: JSON.stringify({
+        message: `add ${permitted.length} permitted MCQs`,
+        content: Buffer.from(JSON.stringify(permitted)).toString('base64'),
+      }),
+    });
+
+    if (!ghRes.ok) {
+      const errText = await ghRes.text();
+      return res.status(ghRes.status).json({ error: `GitHub push failed: ${errText.slice(0, 300)}` });
+    }
+
+    return res.json({
+      ok: true,
+      repo,
+      filePath,
+      pushedCount: permitted.length,
+    });
+  } catch (err) {
+    return res
+      .status(500)
+      .json({ error: err instanceof Error ? err.message : 'RESTART 27 push failed' });
   }
 });
 

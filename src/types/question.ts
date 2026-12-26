@@ -61,6 +61,7 @@ export interface QuestionStats {
   writtenCount: number;
   bySubject: Array<{ subject: string; total: number }>;
   byChapter: Array<{ chapter: string; subject: string; total: number }>;
+  byParentChapter?: Array<{ subject: string; chapterNum: number; total: number }>;
   byBoard: Array<{ board: string; count: number }>;
   bySource: Record<SourceType, number>;
 }
